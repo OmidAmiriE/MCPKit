@@ -46,3 +46,25 @@ def test_a_stream_with_a_refused_argument():
         text = review.report(d)
         assert "move: 3 (1)" in text and "Did you mean volume" in text and "Never used:\n  look" in text and "a way to see the lamp" in text
         assert "1 call(s) have no saved result" in text and "no saved conversation" in review.report(Path(d) / "nothing")
+
+
+def test_the_words_of_a_project():
+    with tempfile.TemporaryDirectory() as d:
+        use = lambda i, name: {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": "mcp__house__" + name, "input": {}}]}}
+        res = lambda i, t: {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": i, "content": t}]}}
+        rows = [use("1", "bake"), res("1", "Done.\nTaste test: FAIL\n- too salty\n- cold"), use("2", "bake"), res("2", "Oven failed: no power"),
+                use("3", "bake"), res("3", "Done.\nTaste test: FAIL\n- too salty"), use("4", "let_rise"), res("4", "ok"), use("5", "let_rise"), res("5", "ok")]
+        (Path(d) / "bake.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        (Path(d) / "NOTES_TO_US.md").write_text("I wish the oven had a window to look through.", encoding="utf-8")
+        f = Path(d) / "review.json"
+        f.write_text(json.dumps({"failed": "^Oven failed|Taste test: FAIL\n- ([^\n]+)", "streams": ["bake.jsonl"],
+                                 "feedback": ["NOTES_TO_US.md"], "waits": ["let_rise"]}), encoding="utf-8")
+        own = review.words(f)
+        text = review.report(d, words=own)
+        assert "bake: 3 (3)" in text and "2x bake: too salty" in text and "a window to look through" in text and "same answer" not in text
+        assert "no saved conversation" in review.report(d)                 # without the project's words
+        saved, review.WORDS = review.WORDS, f                              # a review.json next to the kit is found by itself
+        try:
+            assert review.words() == own
+        finally:
+            review.WORDS = saved

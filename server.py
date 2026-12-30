@@ -86,7 +86,8 @@ class StdioServer:
         self.image_max_side, self.log, self.versions = image_max_side, log, tuple(protocol_versions)
         self._out, self._out_lock = None, threading.Lock()
         self._ready, self._setup_lock, self._setup_error = False, threading.Lock(), None
-        self._cancelled, self._threads = set(), []
+        self._open, self._cancelled, self._ids_lock = set(), set(), threading.Lock()   # ids of calls not answered yet; those given up on
+        self._threads = []
         self._jobs = queue.Queue()
 
     # ----- the wire -----
@@ -97,8 +98,7 @@ class StdioServer:
             self._out.flush()
 
     def _reply(self, rid, result=None, error=None):
-        if rid in self._cancelled:   # the client gave up on it: no answer (spec: cancellation)
-            self._cancelled.discard(rid)
+        if self._given_up(rid, over=True):   # no answer (spec: cancellation)
             return
         msg = {"jsonrpc": "2.0", "id": rid}
         if error is not None:
@@ -106,6 +106,15 @@ class StdioServer:
         else:
             msg["result"] = result
         self.send(msg)
+
+    def _given_up(self, rid, over=False):
+        """Has the client cancelled this call? over: the call ends here, so forget its id."""
+        with self._ids_lock:
+            given_up = rid in self._cancelled
+            if over or given_up:
+                self._open.discard(rid)
+                self._cancelled.discard(rid)
+            return given_up
 
     def serve(self, stdin=None, stdout=None):
         """Answer requests until stdin closes. stdin/stdout: binary streams (default: the process's own)."""
@@ -150,13 +159,18 @@ class StdioServer:
         if not isinstance(msg, dict) or "method" not in msg:
             return   # a response to something we never asked, or junk: nothing to answer
         method, params, rid = msg["method"], msg.get("params") or {}, msg.get("id")
+        if isinstance(rid, (dict, list)):
+            self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request: an id is a string or a number"}})
+            return
         if not isinstance(params, dict):
             if "id" in msg:
                 self._reply(rid, error={"code": -32602, "message": "Invalid params: an object is expected"})
             return
         if "id" not in msg:   # a notification
             if method == "notifications/cancelled":
-                self._cancelled.add(params.get("requestId"))
+                with self._ids_lock:
+                    if params.get("requestId") in self._open:   # else it is answered already: nothing to give up
+                        self._cancelled.add(params["requestId"])
             return
         if method == "initialize":
             asked = params.get("protocolVersion")
@@ -170,6 +184,8 @@ class StdioServer:
             self._reply(rid, {})
         elif method in ("tools/list", "tools/call"):
             job = (rid, method, params)
+            with self._ids_lock:
+                self._open.add(rid)
             if self.concurrent:
                 t = threading.Thread(target=self._run_job, args=(job,), name=f"mcp-{rid}", daemon=True)
                 self._threads = [x for x in self._threads if x.is_alive()] + [t]
@@ -191,10 +207,8 @@ class StdioServer:
             job = self._jobs.get()
             if job is None:
                 return
-            if job[0] in self._cancelled:
-                self._cancelled.discard(job[0])
-                continue
-            self._run_job(job)
+            if not self._given_up(job[0]):
+                self._run_job(job)
 
     # ----- the work -----
     def _ensure_setup(self):
@@ -210,6 +224,21 @@ class StdioServer:
                 self._setup_error = f"{type(e).__name__}: {str(e)[:300]}"
 
     def _run_job(self, job):
+        """Do one job and answer it. Whatever goes wrong, the client gets an answer and the calls after it still run."""
+        try:
+            self._do_job(job)
+        except Exception as e:   # a reply that can't be written as JSON, say
+            traceback.print_exc(file=sys.stderr)
+            why = f"the reply could not be sent ({type(e).__name__}: {str(e)[:300]})"
+            try:
+                if job[1] == "tools/call":
+                    self._reply(job[0], self.content(Result(f"Server error: the tool ran, but {why}.", is_error=True)))
+                else:
+                    self._reply(job[0], error={"code": -32603, "message": f"Server error: {why}"})
+            except Exception:   # the client is gone
+                traceback.print_exc(file=sys.stderr)
+
+    def _do_job(self, job):
         rid, method, params = job
         self._ensure_setup()
         if self._setup_error:
@@ -222,7 +251,8 @@ class StdioServer:
             self._reply(rid, {"tools": self.registry.mcp_tools()})
             return
         name, args = params.get("name"), params.get("arguments") or {}
-        token = (params.get("_meta") or {}).get("progressToken")
+        meta = params.get("_meta")
+        token = meta.get("progressToken") if isinstance(meta, dict) else None
         _current.call = {"server": self, "token": token, "id": rid, "name": name}
         t0 = time.perf_counter()
         try:

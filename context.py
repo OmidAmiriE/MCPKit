@@ -99,10 +99,18 @@ def prune_failures(messages, failed, tool="run_code", done=None, blank=None, sho
     return changed
 
 
+def _same_arguments(raw):
+    """A call's arguments (JSON text) in one fixed form, so key order and spaces make no difference."""
+    try:
+        return json.dumps(json.loads(raw), sort_keys=True)
+    except (TypeError, ValueError):   # not JSON text: as it is
+        return json.dumps(raw, sort_keys=True)
+
+
 def prune_repeats(messages, read_only, note=SAME_RESULT):
     """Calls of the read_only tools made again with the same arguments and the same result: the older results
     become note."""
-    calls = {c.get("id"): c["function"]["name"] + json.dumps(c["function"].get("arguments"))
+    calls = {c.get("id"): c["function"]["name"] + _same_arguments(c["function"].get("arguments"))
              for c in tool_calls(messages) if c["function"]["name"] in read_only}
     seen, changed = set(), False
     for m in reversed(messages):

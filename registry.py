@@ -120,10 +120,16 @@ class Registry:
             hints = typing.get_type_hints(f, include_extras=True)
             convs = {k: c for k in sig.parameters if (c := converter_for(hints.get(k, sig.parameters[k].annotation))) is not None}
 
+            rest = next((k for k, p in sig.parameters.items() if p.kind is p.VAR_KEYWORD), None)   # **rest takes any other name
+            rest_conv = convs.pop(rest, None)
+
             def run(args, f=f, convs=convs):
-                return f(**{k: (convs[k](v) if k in convs and v is not None else v) for k, v in args.items()})
+                def value(k, v):
+                    conv = convs.get(k) if k in sig.parameters and k != rest else rest_conv
+                    return conv(v) if conv and v is not None else v
+                return f(**{k: value(k, v) for k, v in args.items()})
             schema = function_schema(f)
-            schema["additionalProperties"] = False   # a Python function can't take names it doesn't list
+            schema.setdefault("additionalProperties", False)   # without **rest a Python function can't take names it doesn't list
             self._tools[name or f.__name__] = Tool(name or f.__name__, inspect.cleandoc(description or f.__doc__ or ""),
                                                    schema, run, annotations, self.validate if validate is None else validate)
             return f

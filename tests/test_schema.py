@@ -50,6 +50,86 @@ def test_schema_for_types():
                   "required": ["p"], "additionalProperties": False}
 
 
+class RefModel(FakeModel):   # what pydantic writes for: a tree, an inner model with a description, one with a default, a field "title"
+    @classmethod
+    def model_json_schema(cls):
+        point = {"title": "P", "type": "object", "properties": {"x": {"type": "integer", "title": "X"}}, "required": ["x"]}
+        tree = {"title": "Tree", "type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string"}, "kids": {"type": "array", "default": [], "items": {"$ref": "#/$defs/Tree"}}}}
+        return {"$defs": {"P": point, "Tree": tree}, "title": "RefModel", "type": "object", "required": ["title", "at"], "properties": {
+            "title": {"type": "string", "title": "Title"}, "at": {"$ref": "#/$defs/P", "description": "where"},
+            "to": {"$ref": "#/$defs/P", "default": {"x": 2, "title": "kept"}}, "tree": {"$ref": "#/$defs/Tree"}}}
+
+
+@dataclasses.dataclass
+class Part:
+    name: str
+    size: Box | None = None
+    parts: "list[Part]" = dataclasses.field(default_factory=list)
+
+
+class Folder(TypedDict):
+    name: str
+    folders: "list[Folder]"
+
+
+def test_what_stands_next_to_a_ref_is_kept_and_the_inner_values_are_checked():
+    s = schema_for(RefModel)
+    p = {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}
+    assert s["properties"]["at"] == {**p, "description": "where"}
+    assert s["properties"]["to"] == {**p, "default": {"x": 2, "title": "kept"}}
+    assert s["properties"]["title"] == {"type": "string"}             # a field called title is a field
+    assert "$" not in json.dumps(s)
+    assert check_object({"title": "a", "at": {"x": "zz"}}, s)[1] == ['at x should be a whole number, not "zz"']
+    assert check_object({"title": "a", "at": {"x": "3"}}, s) == ({"title": "a", "at": {"x": 3}}, [])
+
+
+def test_types_that_hold_themselves():
+    again = {"type": "object", "description": "again an object with: name, kids"}
+    assert schema_for(RefModel)["properties"]["tree"]["properties"]["kids"] == {"type": "array", "default": [], "items": again}
+    whole = RefModel.model_json_schema()
+    root = type("Root", (FakeModel,), {"model_json_schema": classmethod(lambda cls: {"$defs": whole["$defs"], "$ref": "#/$defs/Tree"})})
+    assert schema_for(root)["properties"]["kids"]["items"] == again    # the model itself is the tree
+    assert schema_for(Folder)["properties"]["folders"]["items"]["description"] == "again an object with: name, folders"
+    assert schema_for(tuple[Box, Box]) == {"type": "array", "items": schema_for(Box)}   # twice side by side is not inside itself
+    reg, seen = Registry("t"), []
+
+    @reg.tool
+    def build(part: Part) -> str:
+        seen.append(part)
+        return "ok"
+    r = reg.call("build", {"part": {"name": "car", "parts": [{"name": "door", "size": {"lo": [0], "hi": [1]}, "parts": [{"name": "lock"}]}]}})
+    assert r.text == "ok" and seen == [Part("car", None, [Part("door", Box([0], [1]), [Part("lock")])])]
+
+
+def test_a_tool_that_takes_any_other_name():
+    reg = Registry("t")
+
+    @reg.tool
+    def loose(x: int, **rest):
+        return {"x": x, **rest}
+
+    @reg.tool
+    def numbers(**levels: float):
+        return levels
+
+    @reg.tool
+    def boxes(box: Box, **more: Box):
+        return [type(b).__name__ for b in (box, *more.values())]
+    assert reg.call("loose", {"x": "1", "color": "red", "rest": 2}).structured == {"x": 1, "color": "red", "rest": 2}
+    assert reg.call("numbers", {"lamp": "0.5"}).structured == {"lamp": 0.5}
+    assert reg.call("numbers", {"lamp": "much"}).text == 'Not done: numbers got a bad argument: lamp should be a number, not "much".'
+    b = {"lo": [0], "hi": [1]}
+    assert json.loads(reg.call("boxes", {"box": b, "other": b}).text) == ["Box", "Box"]
+    assert reg["loose"].schema["additionalProperties"] is True and reg["numbers"].schema["additionalProperties"] == {"type": "number"}
+
+
+def test_true_is_not_one_in_a_list_of_choices():
+    s = {"type": "object", "properties": {"n": schema_for(Literal[1, "auto"]), "b": schema_for(Literal[True, "auto"])}}
+    assert check_object({"n": 1, "b": True}, s) == ({"n": 1, "b": True}, [])
+    assert check_object({"n": True, "b": 1}, s)[1] == ['n should be one of 1, "auto"', 'b should be one of true, "auto"']
+
+
 def test_function_schema_defaults():
     def f(topic: str = "all", power: float | None = None, drag: float = 1.0, names: list[str] | None = None, *, n: int):
         pass

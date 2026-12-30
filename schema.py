@@ -33,30 +33,48 @@ def _is_model(t):
     return isinstance(t, type) and hasattr(t, "model_json_schema") and hasattr(t, "model_validate")
 
 
+def _again(names):
+    """The schema of an object inside another of its own kind (a tree's branches). Written out it would never end."""
+    return {"type": "object", **({"description": f"again an object with: {', '.join(names)}"} if names else {})}
+
+
 def _inline_refs(schema):
-    """Replace $ref/$defs (pydantic's output) by the definitions themselves, and drop titles: models read plain trees best."""
+    """Replace $ref/$defs (pydantic's output) by the definitions themselves, and drop titles: models read plain trees best.
+    What stands next to a $ref (a description, a default) is kept."""
     defs = schema.get("$defs") or schema.get("definitions") or {}
 
-    def walk(x):
-        if isinstance(x, dict):
-            if "$ref" in x and len(x) == 1:
-                return walk(defs[x["$ref"].rsplit("/", 1)[-1]])
-            return {k: walk(v) for k, v in x.items() if k not in ("$defs", "definitions", "title")}
+    def walk(x, inside=()):
         if isinstance(x, list):
-            return [walk(v) for v in x]
-        return x
+            return [walk(v, inside) for v in x]
+        if not isinstance(x, dict):
+            return x
+        if "$ref" in x:
+            name = x["$ref"].rsplit("/", 1)[-1]
+            d, beside = defs[name], walk({k: v for k, v in x.items() if k != "$ref"}, inside)
+            if name not in inside:
+                return {**walk(d, inside + (name,)), **beside}
+            return {**(_again(d["properties"]) if d.get("properties") else {k: d[k] for k in ("type",) if k in d}), **beside}
+        out = {}
+        for k, v in x.items():
+            if k == "properties":   # names of fields, which may be called "title" too
+                out[k] = {n: walk(p, inside) for n, p in v.items()}
+            elif k in ("default", "const", "enum", "examples"):   # values, not schemas
+                out[k] = v
+            elif k not in ("$defs", "definitions", "title"):
+                out[k] = walk(v, inside)
+        return out
     return walk(schema)
 
 
-def schema_for(t):
-    """The JSON schema for one type hint."""
+def schema_for(t, inside=()):
+    """The JSON schema for one type hint. inside: the dataclasses and TypedDicts it stands in (for ones that hold themselves)."""
     if t is EMPTY or t is typing.Any or t is object:
         return {}
     if t is None or t is _NONE:
         return {"type": "null"}
     origin, args = typing.get_origin(t), typing.get_args(t)
     if origin is typing.Annotated:
-        out = dict(schema_for(args[0]))
+        out = dict(schema_for(args[0], inside))
         for extra in args[1:]:
             if isinstance(extra, str):
                 out["description"] = extra
@@ -64,7 +82,7 @@ def schema_for(t):
                 out.update(extra)
         return out
     if origin is typing.Union or (hasattr(types, "UnionType") and isinstance(t, types.UnionType)):
-        return {"anyOf": [schema_for(a) for a in args]}
+        return {"anyOf": [schema_for(a, inside) for a in args]}
     if origin is typing.Literal:
         out = {"enum": list(args)}
         kinds = {type(a) for a in args}
@@ -76,12 +94,12 @@ def schema_for(t):
     if origin in (list, tuple, set, frozenset) or t in (list, tuple, set):
         out = {"type": "array"}
         if args:   # tuple[X, ...] and list[X] alike: items of the first type
-            out["items"] = schema_for(args[0])
+            out["items"] = schema_for(args[0], inside)
         return out
     if origin is dict or t is dict:
         out = {"type": "object"}
         if len(args) == 2:
-            out["additionalProperties"] = schema_for(args[1])
+            out["additionalProperties"] = schema_for(args[1], inside)
         return out
     if t is bool:
         return {"type": "boolean"}
@@ -95,14 +113,18 @@ def schema_for(t):
         return _inline_refs(t.model_json_schema())
     if _is_typeddict(t):
         hints = typing.get_type_hints(t, include_extras=True)
+        if t in inside:
+            return _again(hints)
         required = getattr(t, "__required_keys__", set(hints) if t.__total__ else set())
-        return {"type": "object", "properties": {k: schema_for(v) for k, v in hints.items()},
+        return {"type": "object", "properties": {k: schema_for(v, inside + (t,)) for k, v in hints.items()},
                 **({"required": [k for k in hints if k in required]} if required else {}), "additionalProperties": False}
     if dataclasses.is_dataclass(t):
         hints = typing.get_type_hints(t, include_extras=True)
         fields = dataclasses.fields(t)
+        if t in inside:
+            return _again([f.name for f in fields])
         required = [f.name for f in fields if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
-        return {"type": "object", "properties": {f.name: schema_for(hints.get(f.name, EMPTY)) for f in fields},
+        return {"type": "object", "properties": {f.name: schema_for(hints.get(f.name, EMPTY), inside + (t,)) for f in fields},
                 **({"required": required} if required else {}), "additionalProperties": False}
     raise TypeError(f"no JSON schema for the type hint {t!r}")
 
@@ -116,12 +138,19 @@ def _json_default(v):
 
 
 def function_schema(fn, skip=()):
-    """The arguments schema of a function, from its signature and type hints. Parameters named in skip are left out."""
+    """The arguments schema of a function, from its signature and type hints. Parameters named in skip are left out.
+    **rest becomes additionalProperties: any other name, with a value of its type."""
     sig = inspect.signature(fn)
     hints = typing.get_type_hints(fn, include_extras=True)
-    props, required = {}, []
+    props, required, rest = {}, [], None
     for name, p in sig.parameters.items():
-        if name in skip or p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+        if name in skip or p.kind is p.VAR_POSITIONAL:
+            continue
+        if p.kind is p.VAR_KEYWORD:
+            try:
+                rest = schema_for(hints.get(name, p.annotation)) or True
+            except TypeError:   # a hint with no schema (Unpack[...]): any value
+                rest = True
             continue
         s = dict(schema_for(hints.get(name, p.annotation)))
         if p.default is EMPTY:
@@ -132,6 +161,8 @@ def function_schema(fn, skip=()):
     out = {"type": "object", "properties": props}
     if required:
         out["required"] = required
+    if rest is not None:
+        out["additionalProperties"] = rest
     return out
 
 
@@ -158,9 +189,11 @@ def converter_for(t):
     if _is_model(t):
         return t.model_validate
     if dataclasses.is_dataclass(t):
-        hints = typing.get_type_hints(t)
-        convs = {k: converter_for(v) for k, v in hints.items()}
-        return lambda v: t(**{k: (convs[k](x) if convs.get(k) else x) for k, x in v.items()})
+        def make_one(v):   # looks its fields up only now: a dataclass may hold itself
+            hints = typing.get_type_hints(t)
+            convs = {k: converter_for(hints[k]) for k in v if k in hints}
+            return t(**{k: (convs[k](x) if convs.get(k) else x) for k, x in v.items()})
+        return make_one
     return None
 
 
@@ -195,7 +228,7 @@ def _coerce(value, s):
             first = first or problem
         return value, f"should be {_describe(s)}"
     if "enum" in s and "type" not in s:
-        if value in s["enum"]:
+        if any(value == e and isinstance(value, bool) == isinstance(e, bool) for e in s["enum"]):   # in Python True == 1
             return value, None
         return value, f"should be {_describe(s)}" + did_you_mean(value, [str(e) for e in s["enum"]])
     t = s.get("type")

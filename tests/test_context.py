@@ -43,6 +43,16 @@ def test_repeated_identical_reads_fold_to_one_line():
     assert [x["content"] for x in m if x["role"] == "tool"] == [ctx.SAME_RESULT, "B", "A", "ok"]
 
 
+def test_the_same_arguments_written_another_way_are_a_repeat():
+    def twice(a, b):
+        calls = [{"id": f"c{i}", "type": "function", "function": {"name": "docs", "arguments": x}} for i, x in enumerate((a, b))]
+        return [x for c in calls for x in ({"role": "assistant", "tool_calls": [c]}, {"role": "tool", "tool_call_id": c["id"], "content": "A"})]
+    assert ctx.prune_repeats(twice('{"a":1,"b":2}', '{"b": 2, "a": 1}'), ("docs",))
+    assert ctx.prune_repeats(twice('{"a": 1', '{"a": 1'), ("docs",)) and ctx.prune_repeats(twice(None, None), ("docs",))   # no JSON, no arguments
+    assert not ctx.prune_repeats(twice('{"a":1,"b":2}', '{"a":2,"b":1}'), ("docs",))
+    assert not ctx.prune_repeats(twice('{"a":1}', '{"a":true}'), ("docs",))
+
+
 def test_old_results_fold_into_a_running_log():
     m = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
     for i in range(8):

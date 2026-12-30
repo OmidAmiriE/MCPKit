@@ -22,6 +22,7 @@ def main(pattern=""):
     for f in sorted(HERE.glob("test_*.py")):
         spec = importlib.util.spec_from_file_location(f"mcpkit_tests.{f.stem}", f)
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod   # type hints written as text are looked up there
         spec.loader.exec_module(mod)
         for name in sorted(n for n in dir(mod) if n.startswith("test_")):
             if pattern and pattern not in name and pattern not in f.stem:
